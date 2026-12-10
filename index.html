@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xadrez</title>
+<style>
+:root{--light:#f0d9b5;--dark:#b58863;--bg:#262421;--fg:#f2f2f2;--panel:#312e2b}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:Arial,sans-serif}
+main{max-width:900px;margin:0 auto;padding:16px}
+h1{margin:0 0 12px}
+h2{font-size:1rem;margin:16px 0 6px}
+.layout{display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start}
+.boardwrap{position:relative}
+#board{display:grid;grid-template-columns:repeat(8,1fr);width:min(92vw,560px);aspect-ratio:1;border:4px solid var(--panel)}
+.sq{position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.sq.light{background:var(--light)}.sq.dark{background:var(--dark)}
+.sq.last{box-shadow:inset 0 0 0 100px rgba(255,235,59,.35)}
+.sq.sel{box-shadow:inset 0 0 0 100px rgba(80,160,255,.5)}
+.sq.check{box-shadow:inset 0 0 0 100px rgba(230,40,40,.55)}
+.sq.tgt::after{content:"";width:28%;height:28%;border-radius:50%;background:rgba(0,0,0,.28)}
+.sq.cap::after{content:"";position:absolute;inset:6%;border-radius:50%;border:5px solid rgba(0,0,0,.35)}
+.pc{font-size:min(9vw,52px);line-height:1;user-select:none}
+.pc.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
+.pc.b{color:#111}
+.coord{position:absolute;font-size:10px;font-weight:bold;color:rgba(0,0,0,.55)}
+.coord.r{top:2px;left:3px}.coord.f{bottom:1px;right:3px}
+aside{background:var(--panel);padding:14px;border-radius:8px;min-width:220px;flex:1;max-width:320px}
+#status{font-weight:bold;margin:0 0 10px}
+.btns{display:flex;gap:8px}
+button{padding:8px 12px;border:0;border-radius:6px;background:#769656;color:#fff;font-size:14px;cursor:pointer}
+button:hover{background:#6a8a4b}
+#moves{margin:0;padding-left:24px;max-height:260px;overflow:auto}
+#promo{position:absolute;inset:0;background:rgba(0,0,0,.7);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px}
+#promoBtns{display:flex;gap:8px}
+#promoBtns button{font-size:34px;background:var(--light);color:#111;padding:4px 12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>♞ Xadrez</h1>
+  <div class="layout">
+    <div class="boardwrap">
+      <div id="board"></div>
+      <div id="promo" hidden><p>Promover para:</p><div id="promoBtns"></div></div>
+    </div>
+    <aside>
+      <p id="status"></p>
+      <div class="btns">
+        <button id="undo">Desfazer</button>
+        <button id="new">Novo jogo</button>
+      </div>
+      <h2>Jogadas</h2>
+      <ol id="moves"></ol>
+    </aside>
+  </div>
+</main>
+<script>
+'use strict';
+// ===== Motor de xadrez (regras) =====
+// Tabuleiro: vetor de 64 casas. Índice 0 = a8, 63 = h1. Maiúscula = brancas, minúscula = pretas.
+const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+const isW = p => p === p.toUpperCase();
+const opp = c => (c === 'w' ? 'b' : 'w');
+const at = (b, r, c) => (r >= 0 && r < 8 && c >= 0 && c < 8 ? b[r * 8 + c] : null);
+const N = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+const K = [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]];
+const DG = [[-1,-1],[-1,1],[1,-1],[1,1]], OR = [[-1,0],[1,0],[0,-1],[0,1]];
+
+function newState() {
+  const b = [];
+  for (const ch of START) {
+    if (ch === '/') continue;
+    if (/\d/.test(ch)) for (let k = 0; k < +ch; k++) b.push('');
+    else b.push(ch);
+  }
+  return { b, turn: 'w', castle: 'KQkq', ep: -1 };
+}
+
+// A casa sq é atacada por alguma peça da cor "by"?
+function attacked(b, sq, by) {
+  const r = sq >> 3, c = sq & 7, w = by === 'w';
+  const P = x => (w ? x.toUpperCase() : x.toLowerCase());
+  const pr = w ? r + 1 : r - 1;
+  for (const dc of [-1, 1]) if (at(b, pr, c + dc) === P('p')) return true;
+  for (const [dr, dc] of N) if (at(b, r + dr, c + dc) === P('n')) return true;
+  for (const [dr, dc] of K) if (at(b, r + dr, c + dc) === P('k')) return true;
+  for (const [ds, pc] of [[DG, 'b'], [OR, 'r']]) {
+    for (const [dr, dc] of ds) {
+      let y = r + dr, x = c + dc, q;
+      while ((q = at(b, y, x)) === '') { y += dr; x += dc; }
+      if (q && (q === P(pc) || q === P('q'))) return true;
+    }
+  }
+  return false;
+}
+
+// Jogadas pseudo-legais (ainda não verificam se o próprio rei fica em xeque)
+function pseudo(s, col) {
+  const b = s.b, w = col === 'w', out = [];
+  const push = (from, to, x) => out.push({ from, to, ...x });
+  for (let i = 0; i < 64; i++) {
+    const p = b[i];
+    if (!p || isW(p) !== w) continue;
+    const r = i >> 3, c = i & 7, t = p.toLowerCase();
+    if (t === 'p') {
+      const d = w ? -1 : 1, promoRow = w ? 0 : 7, one = (r + d) * 8 + c;
+      const addP = (to, x) => {
+        if (to >> 3 === promoRow) for (const q of 'qrbn') push(i, to, { promo: w ? q.toUpperCase() : q, ...x });
+        else push(i, to, x);
+      };
+      if (b[one] === '') {
+        addP(one);
+        if (r === (w ? 6 : 1) && b[one + d * 8] === '') push(i, one + d * 8, { dbl: true });
+      }
+      for (const dc of [-1, 1]) {
+        const x = c + dc;
+        if (x < 0 || x > 7) continue;
+        const to = (r + d) * 8 + x, q = b[to];
+        if (q && isW(q) !== w) addP(to);
+        else if (to === s.ep) push(i, to, { ep: true });
+      }
+    } else if (t === 'n' || t === 'k') {
+      for (const [dr, dc] of t === 'n' ? N : K) {
+        const q = at(b, r + dr, c + dc);
+        if (q === null) continue;
+        if (q === '' || isW(q) !== w) push(i, (r + dr) * 8 + c + dc);
+      }
+    } else {
+      const ds = t === 'b' ? DG : t === 'r' ? OR : DG.concat(OR);
+      for (const [dr, dc] of ds) {
+        let y = r + dr, x = c + dc, q;
+        while ((q = at(b, y, x)) !== null) {
+          if (q === '') push(i, y * 8 + x);
+          else { if (isW(q) !== w) push(i, y * 8 + x); break; }
+          y += dr; x += dc;
+        }
+      }
+    }
+  }
+  // Roque: rei na casa inicial, casas livres e sem passar por casas atacadas
+  const e = w ? 60 : 4, en = opp(col), cs = s.castle;
+  if (b[e] === (w ? 'K' : 'k') && !attacked(b, e, en)) {
+    const R = w ? 'R' : 'r';
+    if (cs.includes(w ? 'K' : 'k') && b[e + 3] === R && !b[e + 1] && !b[e + 2] &&
+        !attacked(b, e + 1, en) && !attacked(b, e + 2, en)) push(e, e + 2, { castle: 'K' });
+    if (cs.includes(w ? 'Q' : 'q') && b[e - 4] === R && !b[e - 1] && !b[e - 2] && !b[e - 3] &&
+        !attacked(b, e - 1, en) && !attacked(b, e - 2, en)) push(e, e - 2, { castle: 'Q' });
+  }
+  return out;
+}
+
+// Aplica uma jogada e devolve um novo estado
+function apply(s, m) {
+  const b = s.b.slice(), p = b[m.from];
+  b[m.to] = m.promo || p;
+  b[m.from] = '';
+  if (m.ep) b[(m.from >> 3) * 8 + (m.to & 7)] = '';          // en passant: remove o peão capturado
+  if (m.castle) {                                              // roque: move a torre
+    const [rf, rt] = m.castle === 'K' ? [m.to + 1, m.to - 1] : [m.to - 2, m.to + 1];
+    b[rt] = b[rf]; b[rf] = '';
+  }
+  let cs = s.castle;
+  const strip = { 60: 'KQ', 63: 'K', 56: 'Q', 4: 'kq', 7: 'k', 0: 'q' };
+  for (const sq of [m.from, m.to]) if (strip[sq]) for (const ch of strip[sq]) cs = cs.replace(ch, '');
+  return { b, turn: opp(s.turn), castle: cs, ep: m.dbl ? (m.from + m.to) / 2 : -1 };
+}
+
+const kingAt = (b, c) => b.indexOf(c === 'w' ? 'K' : 'k');
+const inCheck = (s, c = s.turn) => attacked(s.b, kingAt(s.b, c), opp(c));
+const legal = s => pseudo(s, s.turn).filter(m => !inCheck(apply(s, m), s.turn));
+function perft(s, d) { if (!d) return 1; let n = 0; for (const m of legal(s)) n += perft(apply(s, m), d - 1); return n; }
+
+// Notação algébrica simplificada (sem desambiguação)
+function san(s, m) {
+  const p = s.b[m.from].toLowerCase(), sq = i => 'abcdefgh'[i & 7] + (8 - (i >> 3));
+  let t;
+  if (m.castle) t = m.castle === 'K' ? 'O-O' : 'O-O-O';
+  else {
+    const cap = s.b[m.to] || m.ep;
+    t = (p === 'p' ? (cap ? 'abcdefgh'[m.from & 7] : '') : p.toUpperCase()) + (cap ? 'x' : '') + sq(m.to) + (m.promo ? '=' + m.promo.toUpperCase() : '');
+  }
+  const n = apply(s, m);
+  if (inCheck(n)) t += legal(n).length ? '+' : '#';
+  return t;
+}
+
+// ===== Interface =====
+if (typeof document !== 'undefined') {
+  const GL = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+  const $ = id => document.getElementById(id);
+  let s, hist, sel, targets, last, over, pending;
+
+  function start() {
+    s = newState(); hist = []; sel = -1; targets = []; last = null; over = false; pending = null;
+    $('promo').hidden = true;
+    render();
+  }
+
+  function render() {
+    const bd = $('board'); bd.innerHTML = '';
+    const lm = legal(s), chk = inCheck(s), ki = chk ? kingAt(s.b, s.turn) : -1;
+    for (let i = 0; i < 64; i++) {
+      const d = document.createElement('div'), p = s.b[i];
+      d.className = 'sq ' + (((i >> 3) + (i & 7)) % 2 ? 'dark' : 'light') +
+        (i === sel ? ' sel' : '') + (last && (i === last.from || i === last.to) ? ' last' : '') + (i === ki ? ' check' : '');
+      if (targets.some(m => m.to === i)) d.classList.add(p ? 'cap' : 'tgt');
+      if (p) {
+        const sp = document.createElement('span');
+        sp.className = 'pc ' + (isW(p) ? 'w' : 'b');
+        sp.textContent = GL[p.toLowerCase()] + '\uFE0E';
+        d.appendChild(sp);
+      }
+      if ((i & 7) === 0) d.insertAdjacentHTML('beforeend', `<span class="coord r">${8 - (i >> 3)}</span>`);
+      if (i >> 3 === 7) d.insertAdjacentHTML('beforeend', `<span class="coord f">${'abcdefgh'[i & 7]}</span>`);
+      d.onclick = () => click(i);
+      bd.appendChild(d);
+    }
+    over = !lm.length;
+    $('status').textContent = over
+      ? (chk ? `Xeque-mate! ${s.turn === 'w' ? 'Pretas' : 'Brancas'} vencem.` : 'Empate por afogamento.')
+      : `Vez das ${s.turn === 'w' ? 'Brancas' : 'Pretas'}${chk ? ' – xeque!' : ''}`;
+    const ol = $('moves'); ol.innerHTML = '';
+    for (let i = 0; i < hist.length; i += 2) {
+      const li = document.createElement('li');
+      li.textContent = hist[i].t + (hist[i + 1] ? '  ' + hist[i + 1].t : '');
+      ol.appendChild(li);
+    }
+    ol.scrollTop = ol.scrollHeight;
+  }
+
+  function play(m) {
+    hist.push({ t: san(s, m), prev: s, m });
+    s = apply(s, m); last = m; sel = -1; targets = [];
+    render();
+  }
+
+  function click(i) {
+    if (over || pending) return;
+    const ms = targets.filter(m => m.to === i);
+    if (sel >= 0 && ms.length) {
+      if (ms[0].promo) { pending = ms; showPromo(); return; }
+      play(ms[0]); return;
+    }
+    const p = s.b[i];
+    if (p && (isW(p) ? 'w' : 'b') === s.turn) { sel = i; targets = legal(s).filter(m => m.from === i); }
+    else { sel = -1; targets = []; }
+    render();
+  }
+
+  function showPromo() {
+    const box = $('promoBtns'); box.innerHTML = '';
+    for (const q of 'qrbn') {
+      const ch = s.turn === 'w' ? q.toUpperCase() : q, b = document.createElement('button');
+      b.textContent = GL[q] + '\uFE0E';
+      b.onclick = () => { const m = pending.find(x => x.promo === ch); pending = null; $('promo').hidden = true; play(m); };
+      box.appendChild(b);
+    }
+    $('promo').hidden = false;
+  }
+
+  $('undo').onclick = () => {
+    if (!hist.length) return;
+    s = hist.pop().prev; last = hist.length ? hist[hist.length - 1].m : null;
+    sel = -1; targets = []; pending = null; $('promo').hidden = true;
+    render();
+  };
+  $('new').onclick = start;
+  start();
+}
+
+if (typeof module !== 'undefined') module.exports = { newState, legal, apply, perft };
+</script>
+</body>
+</html>
